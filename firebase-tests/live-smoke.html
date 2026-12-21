@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Firebase release smoke test</title>
+  <style>
+    body { max-width: 960px; margin: 36px auto; padding: 0 20px; font: 16px/1.5 system-ui, sans-serif; color: #192338; background: #f4f6fa; }
+    button, a { color: #1757b4; }
+    button { padding: 10px 16px; background: #fff; border: 1px solid #aab9cf; border-radius: 6px; cursor: pointer; font: inherit; }
+    button:disabled { opacity: .5; cursor: default; }
+    iframe { display: block; width: 100%; height: 480px; margin-top: 24px; border: 1px solid #c5cddd; border-radius: 8px; }
+    iframe[hidden] { display: none; }
+    #status { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Firebase release smoke test</h1>
+  <p><a href="../index.html" target="_blank" rel="noopener">Open the local app and sign in with your email/password admin account.</a> Return here and reload if required.</p>
+  <p id="status" role="status">Checking the current sign-in session…</p>
+  <p>This test creates one temporary campus pin, edits it, deletes it, and checks each change after a reload of the admin page. It also verifies the existing smoke-test report. The temporary pin will be removed even if a later check fails.</p>
+  <button id="run" disabled>Run live admin smoke test</button>
+  <ol id="results" aria-live="polite"></ol>
+  <iframe id="admin-frame" title="Admin page under test" hidden></iframe>
+
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+  <script src="../js/firebase.local.js"></script>
+  <script src="../js/firebase.js?v=20261221-firebase2"></script>
+  <script>
+    const status = document.getElementById('status');
+    const run = document.getElementById('run');
+    const results = document.getElementById('results');
+    const frame = document.getElementById('admin-frame');
+    const localOnly = ['localhost', '127.0.0.1'].includes(location.hostname);
+    const reportId = new URLSearchParams(location.search).get('report');
+    let running = false;
+
+    function record(message) {
+      const row = document.createElement('li');
+      row.textContent = message;
+      results.appendChild(row);
+    }
+
+    async function waitFor(predicate, message) {
+      const expires = Date.now() + 25000;
+      while (Date.now() < expires) {
+        const value = predicate();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      throw new Error(message);
+    }
+
+    async function loadAdmin() {
+      frame.hidden = false;
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.src = '../admin.html?local-smoke=' + Date.now();
+      await loaded;
+      return waitFor(() => {
+        const app = frame.contentWindow;
+        return !app.document.body.classList.contains('auth-pending')
+          && typeof app.getPins === 'function'
+          && app.document.getElementById('btn-save-pin') ? app : null;
+      }, 'Admin page did not initialize');
+    }
+
+    async function checkPin(id, name) {
+      const snapshot = await db.collection('campusPins').doc(id).get({ source: 'server' });
+      if (!snapshot.exists || snapshot.data().nameEn !== name) {
+        throw new Error('Firestore contents do not match the expected test pin');
+      }
+    }
+
+    async function updateAvailability(user) {
+      if (running || !localOnly) return;
+      run.disabled = true;
+      if (!user) {
+        status.textContent = 'Sign in to the local app using your email/password admin account first.';
+        return;
+      }
+      try {
+        const token = await user.getIdTokenResult();
+        if (token.signInProvider !== 'password') {
+          status.textContent = 'Please sign out of the app and sign in by email/password for this specific test.';
+          return;
+        }
+        if (!await hasAdminAccess(user)) {
+          status.textContent = 'The current account lacks an active Firestore admin role.';
+          return;
+        }
+        status.textContent = 'Email/password sign-in and admin role verified. Ready to test.';
+        run.disabled = false;
+      } catch {
+        status.textContent = 'Could not verify your session. Try reloading after sign-in.';
+      }
+    }
+
+    run.addEventListener('click', async () => {
+      if (running || !localOnly) return;
+      running = true;
+      run.disabled = true;
+      results.replaceChildren();
+      const originalName = 'Temporary release smoke ' + crypto.randomUUID();
+      const editedName = originalName + ' edited';
+      let pinId;
+      let reportVerified = false;
+      let crudVerified = false;
+      let removed = false;
+      try {
+        if (!auth.currentUser || (await auth.currentUser.getIdTokenResult()).signInProvider !== 'password'
+            || !await hasAdminAccess(auth.currentUser)) throw new Error('Email/password admin session required');
+        record('PASS: Email/password admin authentication and active role');
+        const initial = await db.collection('campusPins').get({ source: 'server' });
+        const initialCount = initial.size;
+        let app = await loadAdmin();
+        app.document.getElementById('btn-drop-pin').click();
+        app.onMapClick({ latlng: { lat: 26.1924, lng: 78.1744 } });
+        app.document.getElementById('f-nameEn').value = originalName;
+        app.document.getElementById('f-nameHi').value = 'अस्थायी परीक्षण';
+        app.document.getElementById('btn-save-pin').click();
+        const created = await waitFor(() => app.getPins().find(pin => pin.nameEn === originalName), 'Create did not finish');
+        pinId = created.id;
+        await checkPin(pinId, originalName);
+        app = await loadAdmin();
+        if (!app.getPins().some(pin => pin.id === pinId && pin.nameEn === originalName)) throw new Error('Create failed after reload');
+        record('PASS: Created pin persisted after admin refresh');
+
+        app.editPin(pinId);
+        app.document.getElementById('f-nameEn').value = editedName;
+        app.document.getElementById('btn-save-pin').click();
+        await waitFor(() => app.getPins().some(pin => pin.id === pinId && pin.nameEn === editedName), 'Edit did not finish');
+        await checkPin(pinId, editedName);
+        app = await loadAdmin();
+        if (!app.getPins().some(pin => pin.id === pinId && pin.nameEn === editedName)) throw new Error('Edit failed after reload');
+        record('PASS: Edited pin persisted after admin refresh');
+
+        app.confirmDelete(pinId);
+        app.document.getElementById('confirm-yes').click();
+        await waitFor(() => !app.getPins().some(pin => pin.id === pinId), 'Delete did not finish');
+        app = await loadAdmin();
+        const finalPin = await db.collection('campusPins').doc(pinId).get({ source: 'server' });
+        if (finalPin.exists || app.getPins().some(pin => pin.id === pinId)) throw new Error('Deleted pin returned after reload');
+        removed = true;
+        const finalCount = (await db.collection('campusPins').get({ source: 'server' })).size;
+        if (finalCount !== initialCount) throw new Error('Campus pin count changed unexpectedly');
+        crudVerified = true;
+        record('PASS: Deleted pin remained absent after refresh; pin count restored to ' + initialCount);
+
+        if (reportId) {
+          const report = await db.collection('pinReports').doc(reportId).get({ source: 'server' });
+          if (!report.exists || !report.data().description.startsWith('Local release smoke test') || report.data().status !== 'open') {
+            throw new Error('Smoke-test report could not be confirmed');
+          }
+          reportVerified = true;
+          record('PASS: Live smoke-test report exists and is readable by admin');
+        }
+        status.textContent = 'Live admin smoke test passed.';
+      } catch (error) {
+        status.textContent = 'Smoke test failed.';
+        record('FAIL: ' + (error.message || 'Unknown test error'));
+      } finally {
+        if (!removed) {
+          try {
+            const candidates = pinId
+              ? [await db.collection('campusPins').doc(pinId).get({ source: 'server' })]
+              : (await db.collection('campusPins').where('nameEn', '==', originalName).get({ source: 'server' })).docs;
+            for (const doc of candidates) {
+              if (doc.exists && [originalName, editedName].includes(doc.data().nameEn)) {
+                await doc.ref.delete();
+                record('Temporary pin removed during cleanup.');
+              }
+            }
+          } catch {
+            record('Cleanup could not be confirmed. Check Firestore for the temporary smoke-test pin.');
+          }
+        }
+        // Same-origin status acknowledgement to the local test server. No user or credential data.
+        const outcome = crudVerified && (!reportId || reportVerified) ? 'passed' : 'failed';
+        const mode = firebase.app().options.projectId.startsWith('demo-') ? 'emulator' : 'live';
+        fetch('live-smoke.html?mode=' + mode + '&cns-smoke=' + outcome + '&crud=' + (crudVerified ? 'pass' : 'fail')
+          + '&report=' + (reportVerified ? 'pass' : 'pending'), { cache: 'no-store' }).catch(() => {});
+        running = false;
+        run.disabled = false;
+      }
+    });
+
+    if (!localOnly) {
+      status.textContent = 'This test runs only on localhost.';
+    } else {
+      auth.onAuthStateChanged(updateAvailability);
+    }
+  </script>
+</body>
+</html>

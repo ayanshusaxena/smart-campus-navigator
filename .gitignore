@@ -1,0 +1,42 @@
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Editor directories and files
+.vscode/
+.idea/
+*.suo
+*.sw?
+
+# Local browser configuration
+/js/mapbox.local.js
+/js/firebase.local.js
+
+# Local Firebase emulator tools and logs
+/firebase-tests/node_modules/
+firebase-debug.log*
+firestore-debug.log*
+.firebase/
+
+# Generated static release and local Vercel metadata
+/dist/
+/.vercel/
+.env.local
+.env.*.local
+
+# Local audit and private credentials
+/DEPLOYMENT_AUDIT.md
+.env
+.env.*
+!.env.example
+node_modules/
+*.pem
+*.key
+*.p12
+*.pfx
+*service-account*.json
+*service_account*.json
+*serviceAccount*.json
+*-firebase-adminsdk-*.json
+credentials.json
+passwords.txt

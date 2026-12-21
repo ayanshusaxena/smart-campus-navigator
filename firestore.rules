@@ -1,0 +1,104 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', false) == true;
+    }
+
+    function boundedString(value, maxLength) {
+      return value is string && value.size() <= maxLength;
+    }
+
+    function validCategory(category) {
+      return category in [
+        'academic', 'lab', 'admin', 'library', 'canteen', 'hostel',
+        'sports', 'parking', 'washroom', 'washroom_girls', 'classroom', 'college'
+      ];
+    }
+
+    function validTiers(tiers) {
+      return tiers is list && tiers.size() > 0 && tiers.size() <= 4
+        && tiers.hasOnly([0, 1, 2, 3]) && tiers.toSet().size() == tiers.size();
+    }
+
+    function validPhoto(photo) {
+      return photo is string && photo.size() <= 175000
+        && photo.matches('^(https://|data:image/(png|jpeg|webp|gif);base64,).*');
+    }
+
+    function validPhotos(photos) {
+      return photos is list && photos.size() <= 5
+        && (photos.size() < 1 || validPhoto(photos[0]))
+        && (photos.size() < 2 || validPhoto(photos[1]))
+        && (photos.size() < 3 || validPhoto(photos[2]))
+        && (photos.size() < 4 || validPhoto(photos[3]))
+        && (photos.size() < 5 || validPhoto(photos[4]));
+    }
+
+    function validPin(pin, pinId) {
+      return pin.keys().hasAll([
+          'id', 'nameEn', 'nameHi', 'category', 'lat', 'lng',
+          'floor', 'block', 'description', 'visibleTiers', 'is_indoor', 'photos'
+        ])
+        && pin.keys().hasOnly([
+          'id', 'nameEn', 'nameHi', 'category', 'lat', 'lng',
+          'floor', 'block', 'description', 'visibleTiers', 'is_indoor', 'photos',
+          'photo', 'nearestNode', 'tier'
+        ])
+        && boundedString(pin.id, 128) && pin.id == pinId
+        && boundedString(pin.nameEn, 120) && pin.nameEn.size() > 0
+        && boundedString(pin.nameHi, 120)
+        && validCategory(pin.category)
+        && pin.lat is number && pin.lat >= -90 && pin.lat <= 90
+        && pin.lng is number && pin.lng >= -180 && pin.lng <= 180
+        && boundedString(pin.floor, 80) && boundedString(pin.block, 80)
+        && boundedString(pin.description, 2000)
+        && validTiers(pin.visibleTiers) && pin.is_indoor is bool
+        && validPhotos(pin.photos)
+        && (!('photo' in pin) || pin.photo == null || validPhoto(pin.photo))
+        && (!('nearestNode' in pin) || pin.nearestNode == null || boundedString(pin.nearestNode, 128))
+        && (!('tier' in pin) || pin.tier in [0, 1, 2, 3]);
+    }
+
+    function validReport(report) {
+      return report.keys().hasAll(['pinId', 'type', 'description', 'reportedBy', 'timestamp', 'status'])
+        && report.keys().hasOnly(['pinId', 'type', 'description', 'reportedBy', 'timestamp', 'status'])
+        && boundedString(report.pinId, 128) && report.pinId.size() > 0
+        && exists(/databases/$(database)/documents/campusPins/$(report.pinId))
+        && report.type in ['wrong_location', 'wrong_name', 'missing_pin', 'other']
+        && boundedString(report.description, 1000)
+        && report.reportedBy == (signedIn() ? request.auth.uid : 'anonymous')
+        && report.timestamp == request.time
+        && report.status == 'open';
+    }
+
+    // The project owner creates or revokes role documents in Firebase Console.
+    // An ordinary account can only read its own role document.
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /campusPins/{pinId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && validPin(request.resource.data, pinId);
+      allow delete: if isAdmin();
+    }
+
+    match /pinReports/{reportId} {
+      allow create: if validReport(request.resource.data);
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
